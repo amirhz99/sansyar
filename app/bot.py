@@ -52,6 +52,15 @@ PROGRESS_MIN_INTERVAL = 0.0
 RECEIPT_TTL_SECONDS = 24 * 60 * 60
 RECEIPT_EXPIRED_NOTICE = ('رسید قبلی منقضی شد چون مبلغش فرستاده نشد. '
                           'اگر هنوز پرداخت کرده‌اید عکس رسید را دوباره بفرستید.')
+# SPEC-061: an amount is money only once its unit is known.  A player's bank app
+# shows Rial, so every prompt that asks for an amount must show both units.
+AMOUNT_FORMAT_NOTICE = ('مبلغ رسید را با واحدش بنویسید؛ مثلاً 1050000 تومان یا 10500000 ریال. '
+                        'برای لغو /cancel.')
+RECEIPT_ASK_AMOUNT = ('رسید دریافت شد. مبلغ دقیق را با واحدش بفرستید؛ '
+                      'مثلاً /amount 150000 یا /amount 1500000 ریال. برای لغو /cancel.')
+# SPEC-061: a *bare* figure this many times the outstanding balance is a unit
+# question, not a payment.  An explicit «تومان»/«ریال» is always taken as declared.
+AMBIGUOUS_AMOUNT_FACTOR = 7
 
 
 def progress_enabled():
@@ -1067,11 +1076,12 @@ class Bot:
                 state['receipt'] = {'file_id': media['file_id'], 'file_key': media.get('file_unique_id') or media['file_id'],
                                     'media_type': media_type, 'chat_id': chat_id,
                                     'message_id': msg['message_id'], 'at': int(time.time())}
-                reply = 'رسید دریافت شد. مبلغ دقیق پرداخت را به تومان بنویسید؛ مثلاً /amount 150000. برای لغو /cancel.'
+                reply = RECEIPT_ASK_AMOUNT
                 # A bare explicit caption is convenient; never infer an amount from the image.
-                amount = self.parse_amount(body)
-                if amount is not None:
-                    reply = self.submit_amount(amount, state, user_id)
+                if self.parse_amount_detail(body) is not None:
+                    # SPEC-061: pass the body, not the parsed int, so the unit
+                    # word (and the Rial figure on the admin card) survives.
+                    reply = self.submit_amount(body, state, user_id)
             elif admin and (msg.get('photo') or msg.get('document')):
                 media_type = 'photo' if msg.get('photo') else 'document'
                 media = msg['photo'][-1] if media_type == 'photo' else msg['document']
@@ -1101,12 +1111,11 @@ class Bot:
                         # a ``declare_debt`` card and told the player, in words,
                         # that the receipt had been recorded.  Fail closed and
                         # ask again instead.
-                        amount = self.parse_amount(body)
-                        if amount is None:
-                            raise UserError(
-                                'مبلغ رسید را فقط به تومان و به صورت یک عدد بنویسید؛ '
-                                'مثلاً 1050000 یا /amount 1050000. برای لغو /cancel.')
-                        command = {'action': 'payment_amount', 'args': {'amount': amount}}
+                        if self.parse_amount_detail(body) is None:
+                            raise UserError(AMOUNT_FORMAT_NOTICE)
+                        # SPEC-061: hand ``submit_amount`` the raw body so a
+                        # «ریال» declaration is converted instead of refused.
+                        command = {'action': 'payment_amount', 'args': {'amount': body}}
                     elif getattr(self.ai, 'use_langgraph', False):
                         # SPEC-028: the acknowledgement message becomes a live
                         # progress feed while the agent works.
@@ -1386,21 +1395,41 @@ class Bot:
             progress.close()
 
     @staticmethod
-    def parse_amount(body):
-        """Return the amount in ``body`` as a positive integer, else ``None``.
+    def parse_amount_detail(body):
+        """Return ``(toman, rial, unit)`` for a body that is one amount, else ``None``.
 
         SPEC-042: a turn can legitimately carry several lines, and before
         SPEC-042 a redelivered update produced the same line ten times.  Only a
         body whose *last* non-empty line is a single numeric token is an amount;
         any surrounding chatter still returns ``None`` so a sentence that merely
         mentions a number is never read as a payment.
+
+        SPEC-061: «ریال» is a unit, not a mistake.  ``52500000 ریال`` is
+        5,250,000 Toman; a Rial figure that is not a whole number of Toman is
+        refused rather than rounded.  ``unit`` is ``'rial'``, ``'toman'`` (which
+        includes the colloquial «تومن»), or ``None`` when the body carried no
+        unit word — only then may a caller treat a huge figure as ambiguous.
         """
         lines = [line for line in str(body or '').splitlines() if line.strip()]
         if not lines:
             return None
         value = normalize(lines[-1]).replace(',', '').replace('٬', '')
-        match = re.fullmatch(r'(\d+)\s*(?:تومان)?', value)
-        return integer(match.group(1), 'مبلغ پرداخت', 1) if match else None
+        match = re.fullmatch(r'(\d+)\s*(تومان|تومن|ریال)?', value)
+        if not match:
+            return None
+        amount = integer(match.group(1), 'مبلغ پرداخت', 1)
+        unit = match.group(2)
+        if unit == 'ریال':
+            if amount % 10:
+                return None
+            return amount // 10, amount, 'rial'
+        return amount, None, ('toman' if unit else None)
+
+    @staticmethod
+    def parse_amount(body):
+        """Return the amount in ``body`` as a positive integer of Toman, else ``None``."""
+        detail = Bot.parse_amount_detail(body)
+        return detail[0] if detail else None
 
     def command(self, body, admin):
         if not body.startswith('/'):
@@ -1420,7 +1449,7 @@ class Bot:
         if name in ('debt', 'session', 'identify', 'amount', 'confirm', 'deny', 'approve', 'reject'):
             usage = {'debt': '/debt [بازیکن]', 'session': '/session [شماره]',
                      'identify': '/identify نام و نام خانوادگی',
-                     'amount': '/amount مبلغ به تومان',
+                     'amount': '/amount مبلغ (تومان یا ریال)',
                      'confirm': '/confirm کد پیشنهاد', 'deny': '/deny کد پیشنهاد',
                      'approve': '/approve شمارهٔ رسید', 'reject': '/reject شمارهٔ رسید'}
             if name in ('identify', 'amount', 'confirm', 'deny', 'approve', 'reject') and not rest:
@@ -2469,20 +2498,52 @@ class Bot:
             raise UserError('ابتدا معرفی و تأیید هویت لازم است.')
         media = state.get('receipt')
         if not media:
-            raise UserError('اول عکس یا فایل رسید را بفرستید، سپس مبلغ دقیق تومان را اعلام کنید.')
+            raise UserError('اول عکس یا فایل رسید را بفرستید، سپس مبلغ دقیق را با واحد '
+                            '(تومان یا ریال) اعلام کنید.')
+        # SPEC-061: both entry points (a caption and ``/amount``) may hand over
+        # the raw body, so the unit word is parsed here and never lost.
+        if isinstance(amount, str):
+            detail = self.parse_amount_detail(amount)
+            if detail is None:
+                raise UserError(AMOUNT_FORMAT_NOTICE)
+        else:
+            detail = (amount, None, None)
+        amount, declared_rial, unit = detail
+        if unit is None:
+            self.check_ambiguous_amount(amount, player)
         receipt_id = self.service.submit_receipt(player['id'], amount, media, user_id)
         receipt = self.db.one('SELECT * FROM receipts WHERE id=?', (receipt_id,))
+        figures = f"{receipt['amount']:,} تومان"
+        if declared_rial:
+            figures += f" ({declared_rial:,} ریال اعلامی)"
         self.db.queue('sendPhoto' if media['media_type'] == 'photo' else 'sendDocument',
                       {'chat_id': self.config.admin_group, media['media_type']: media['file_id'],
-                       'caption': f"رسید #{receipt_id} | {player['name']} | {receipt['amount']:,} تومان (اعلام کاربر)"})
+                       'caption': f"رسید #{receipt_id} | {player['name']} | {figures}"})
         pending = receipt['status'] == 'pending'
         self.db.say(self.config.admin_group,
-                    f"رسید #{receipt_id} از {player['name']}\nمبلغ اعلامی: {receipt['amount']:,} تومان\n" +
+                    f"رسید #{receipt_id} از {player['name']}\nمبلغ اعلامی: {figures}\n" +
                     ('لطفاً مبلغ، مقصد و تکراری نبودن انتقال را بررسی کنید.' if pending else 'طبق تنظیمات، خودکار ثبت شد؛ بررسی بانکی انجام نشده.'),
                     buttons(f'pay:{receipt_id}', f'reject:{receipt_id}') if pending else None)
         state.pop('receipt', None)
         return (f'رسید #{receipt_id} برای تأیید ادمین ارسال شد؛ هنوز از بدهی کم نشده.' if pending else
                 f'رسید #{receipt_id} در حالت اعتماد ثبت شد.\n' + self.service.debt(player['id']))
+
+    def check_ambiguous_amount(self, amount, player):
+        """SPEC-061: a bare figure far above the debt is a unit question.
+
+        A player who writes the number his bank app shows has written Rial, and
+        before SPEC-061 that figure was either scolded as «یک صفر اضافه» or
+        recorded as a 10× credit.  Nothing is written here: the player is told
+        both readings and how to send each, and the pending photo stays usable.
+        """
+        ids = [player['id'], *self.service.partner_ids(player['id'])]
+        outstanding = sum(max(self.service.balance(pid), 0) for pid in ids)
+        if not outstanding or amount < AMBIGUOUS_AMOUNT_FACTOR * outstanding:
+            return
+        names = ' و '.join(self.service.player(pid)['name'] for pid in ids[:3])
+        raise UserError(f'مبلغ {amount:,} با ماندهٔ {names} ({outstanding:,} تومان) جور نیست؛ '
+                        f'واحد را مشخص کنید: {amount:,} ریال (یعنی {amount // 10:,} تومان) '
+                        f'یا {amount:,} تومان.')
 
     def review(self, receipt_id, approve, actor, source=None):
         row = self.service.review_receipt(receipt_id, approve, actor)
