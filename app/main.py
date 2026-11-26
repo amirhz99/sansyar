@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .bot import Bot
-from .clients import AIClient, APIError, BaleClient
+from .clients import AIClient, APIError, BaleClient, ReceiptReader
 from .config import Config, ROOT, load_env
 from .db import Database
 from .service import UserError, integer, normalize, text
@@ -226,7 +226,7 @@ def run(db, config):
     with db.conn:
         db.set_setting('bot_id', me['id'])
         db.set_setting('bot_username', me.get('username', ''))
-    bot = Bot(db, config, AIClient(config))
+    bot = Bot(db, config, AIClient(config), vision=ReceiptReader(config))
     # SPEC-018: merge rapid fragments into one turn instead of answering each one.
     turns = TurnBuffer(coalesce_seconds())
     # SPEC-013: close proposals that expired while the bot was not running, then
@@ -252,6 +252,11 @@ def run(db, config):
                     closed = bot.sweep_proposals()
                 if closed:
                     LOG.info('Closed %s expired proposals', closed)
+                # SPEC-062: a receipt photo that never got its amount becomes an
+                # admin card instead of waiting invisibly for its TTL.
+                carded = bot.sweep_receipts()
+                if carded:
+                    LOG.info('Carded %s silent receipts', carded)
             bot.remind()
             flush_outbox(db, client)
             # SPEC-018: deliver the turns whose short window has closed before

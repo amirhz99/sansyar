@@ -1,4 +1,5 @@
 import json
+import base64
 import logging
 import urllib.error
 import urllib.request
@@ -46,6 +47,60 @@ class BaleClient:
             code = result.get('error_code', 'unknown') if isinstance(result, dict) else 'unknown'
             raise APIError(f'Bale API error {code}', code=code)
         return result.get('result')
+
+
+# SPEC-062: the amount printed on a receipt photo.  Only the primary model is
+# asked (a fallback may not accept images at all), and every failure returns
+# ``None`` so the caller can build the card from the debt instead.
+VISION_PROMPT = ('این تصویر یک رسید پرداخت است. فقط مبلغی که در رسید نوشته شده را در یک خط '
+                 'به شکل «<عدد> ریال» یا «<عدد> تومان» بنویس. اگر مبلغ خوانا نیست فقط NONE بنویس.')
+VISION_MAX_BYTES = 8 * 1024 * 1024
+
+
+class ReceiptReader:
+    """Return the model's one-line reading of a receipt photo, or ``None``."""
+
+    def __init__(self, config):
+        self.base = f'https://tapi.bale.ai/bot{config.token}'
+        # Bale downloads a file from /file/bot<token>/<path>, not from the API
+        # base the methods live under.
+        self.file_base = f'https://tapi.bale.ai/file/bot{config.token}'
+        self.url = config.ai_url + '/chat/completions'
+        self.key = config.ai_key
+        self.model = getattr(config, 'vision_model', '') or config.ai_model
+
+    def read(self, media):
+        try:
+            file_id = media.get('file_id') if isinstance(media, dict) else None
+            if not isinstance(file_id, str) or not file_id:
+                return None
+            info = post_json(f'{self.base}/getFile', {'file_id': file_id})
+            path = (info.get('result') or {}).get('file_path')
+            if not isinstance(path, str) or not path:
+                return None
+            with urllib.request.urlopen(f'{self.file_base}/{path}', timeout=60) as response:
+                data = response.read(VISION_MAX_BYTES)
+            if not data:
+                return None
+            image = base64.b64encode(data).decode()
+            result = post_json(self.url, {
+                # The configured model spends part of the budget on its own
+                # reasoning before it answers, so 60 tokens returned an empty
+                # string with ``finish_reason='length'``; 400 is the smallest
+                # budget observed to finish this one-line answer.
+                'model': self.model, 'temperature': 0, 'max_tokens': 400,
+                'messages': [{'role': 'user', 'content': [
+                    {'type': 'text', 'text': VISION_PROMPT},
+                    {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + image}}]}]},
+                {'Authorization': 'Bearer ' + self.key}, timeout=90)
+            choice = result['choices'][0]
+            if choice.get('finish_reason') == 'length':
+                return None
+            content = choice['message'].get('content')
+            return content if isinstance(content, str) else None
+        except (APIError, KeyError, IndexError, TypeError, AttributeError, OSError, ValueError):
+            # Never log the image, the answer or the token.
+            return None
 
 
 # Kept as a module-level alias for callers that imported the old name.

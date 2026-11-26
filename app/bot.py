@@ -61,6 +61,10 @@ RECEIPT_ASK_AMOUNT = ('رسید دریافت شد. مبلغ دقیق را با �
 # SPEC-061: a *bare* figure this many times the outstanding balance is a unit
 # question, not a payment.  An explicit «تومان»/«ریال» is always taken as declared.
 AMBIGUOUS_AMOUNT_FACTOR = 7
+# SPEC-062: how long a receipt photo may wait for its amount before the bot
+# cards it itself.  A constant, not a setting: a stale value must never make the
+# bot card a photo the player is still filling in.
+RECEIPT_SILENCE_SECONDS = 20 * 60
 
 
 def progress_enabled():
@@ -223,9 +227,10 @@ CARD_TEXT_LIMIT = 4096
 
 
 class Bot:
-    def __init__(self, db, config, ai):
+    def __init__(self, db, config, ai, vision=None):
         self.db, self.config, self.ai = db, config, ai
         self.service = Service(db)
+        self.vision = vision                  # SPEC-062: reads a receipt image
         self.link_was_duplicate = False      # SPEC-059
         self.context_builder = AIContextBuilder(db, self.service)
         self.session_view = SessionView(self.service)
@@ -2491,6 +2496,115 @@ class Bot:
             return False
         state.pop('receipt', None)
         return True
+
+    @staticmethod
+    def parse_vision_amount(answer):
+        """SPEC-062: read the one line the vision model returned.
+
+        The model is asked for ``<number> <unit>``; anything else (``NONE``, a
+        sentence without a figure, a fractional Rial amount) is ``None``, so the
+        caller falls back to the debt instead of guessing a number.
+        """
+        if not isinstance(answer, str):
+            return None
+        value = normalize(answer).replace(',', '').replace('٬', '')
+        match = re.search(r'(\d+)\s*(ریال|تومان|تومن)', value)
+        if not match:
+            return None
+        amount = integer(match.group(1), 'مبلغ پرداخت', 1)
+        if match.group(2) == 'ریال':
+            return amount // 10 if amount % 10 == 0 else None
+        return amount
+
+    def receipt_amount_from_image(self, media):
+        """SPEC-062: the amount printed on the photo, or ``None``.
+
+        A broken reader must never break the sweep, so every failure — no
+        reader, network, unreadable answer — degrades to ``None``.
+        """
+        if self.vision is None:
+            return None
+        try:
+            answer = self.vision.read(media)
+        except Exception:  # noqa: BLE001 — a background read may not raise
+            LOG.warning('Receipt image read failed for %s', media.get('file_key', '?')[:16])
+            return None
+        return self.parse_vision_amount(answer)
+
+    def sweep_receipts(self, now=None):
+        """SPEC-062: a receipt photo that never got an amount becomes a card.
+
+        SPEC-042 asks the player for the amount once.  When he goes silent the
+        photo used to sit in the conversation state, invisible to the admins,
+        until the TTL dropped it.  After ``RECEIPT_SILENCE_SECONDS`` the bot
+        reads the amount off the image; if it cannot, it builds the card from
+        the player's outstanding balance.  Either way the card says which of the
+        two it is, and nothing moves until an admin clicks.
+        """
+        now = time.time() if now is None else now
+        handled = 0
+        rows = self.db.all("SELECT chat_id, user_id, state, history FROM conversations "
+                           "WHERE state LIKE '%\"receipt\"%'")
+        for row in rows:
+            try:
+                state = json.loads(row['state'] or '{}')
+                history = json.loads(row['history'] or '[]')
+            except ValueError:
+                continue
+            media = state.get('receipt') if isinstance(state, dict) else None
+            if not isinstance(media, dict):
+                continue
+            stamp = media.get('at')
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+                continue
+            if now - stamp < RECEIPT_SILENCE_SECONDS:
+                continue
+            if self.expired_receipt(state):
+                state.pop('receipt', None)
+                self.db.save_conversation(row['chat_id'], row['user_id'], state, history)
+                continue
+            handled += self.silent_receipt_card(row['user_id'], media)
+            state.pop('receipt', None)
+            self.db.save_conversation(row['chat_id'], row['user_id'], state, history)
+        return handled
+
+    def silent_receipt_card(self, user_id, media):
+        """SPEC-062: card one silent receipt.  Returns 1 when a card was made."""
+        player = self.service.linked(user_id)
+        if not player:
+            return 0
+        key = media.get('file_key') or media.get('file_id')
+        if key and self.db.one('SELECT id FROM receipts WHERE file_key=?', (key,)):
+            # The amount arrived late, or this photo was already carded.
+            return 0
+        balance = max(self.service.balance(player['id']), 0)
+        amount = self.receipt_amount_from_image(media)
+        source = 'vision'
+        if amount is None:
+            amount, source = balance, 'debt'
+        if media.get('file_id'):
+            self.db.queue('sendPhoto', {'chat_id': self.config.admin_group,
+                                        'photo': media['file_id'],
+                                        'caption': f"رسید بدون مبلغ — {player['name']}"
+                                                   + (f" | {amount:,} تومان" if amount else '')})
+        if not amount:
+            self.db.say(self.config.admin_group,
+                        f"عکس رسید {player['name']} بدون مبلغ ماند و مانده‌اش صفر است؛ "
+                        f"مبلغ را دستی وارد کنید.")
+            return 1
+        receipt_id = self.service.submit_admin_receipt(player['id'], amount, media, source)
+        figures = f'{amount:,} تومان'
+        line = (f'مبلغ از تصویر رسید خوانده شد: {figures}' if source == 'vision'
+                else f'بازیکن مبلغ رسید را نفرستاد؛ کارت از روی بدهی ساخته شد: {figures}')
+        remaining = max(balance - amount, 0)
+        self.db.say(self.config.admin_group,
+                    f"رسید #{receipt_id} از {player['name']}\n{line}\n"
+                    f"مانده: {balance:,} تومان — با تأیید "
+                    + ('صفر می‌شود.' if not remaining else f'{remaining:,} تومان می‌ماند.'),
+                    buttons(f'pay:{receipt_id}', f'reject:{receipt_id}'))
+        self.db.say(user_id, f'رسیدت با مبلغ {figures} برای تأیید ادمین رفت ('
+                             + ('از تصویر رسید' if source == 'vision' else 'از روی بدهی') + ').')
+        return 1
 
     def submit_amount(self, amount, state, user_id):
         player = self.service.linked(user_id)
