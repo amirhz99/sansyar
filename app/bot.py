@@ -2540,6 +2540,21 @@ class Bot:
             return None
         return self.parse_vision_amount(answer)
 
+    def receipt_is_stale(self, chat_id, now):
+        """SPEC-064: a timestamp-less receipt is pending only while its chat lives.
+
+        ``chat_messages.created_at`` is SQLite's UTC ``YYYY-MM-DD HH:MM:SS``, so a
+        string compare against a ``gmtime`` cutoff is exact and timezone-proof.
+        No history at all means nothing proves the photo stale, so it is kept.
+        """
+        row = self.db.one('SELECT MAX(created_at) AS last FROM chat_messages WHERE chat_id=?',
+                          (chat_id,))
+        last = row['last'] if row else None
+        if not isinstance(last, str) or not last:
+            return False
+        cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now - RECEIPT_TTL_SECONDS))
+        return last < cutoff
+
     def sweep_receipts(self, now=None):
         """SPEC-062: a receipt photo that never got an amount becomes a card.
 
@@ -2565,6 +2580,13 @@ class Bot:
                 continue
             stamp = media.get('at')
             if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+                # SPEC-064: a photo stored before SPEC-042 has no ``at`` and is
+                # only pending while its conversation is alive.  One from
+                # 2026-10-29 was still waiting four weeks later and answered an
+                # ordinary message with «مبلغ رسید را بنویسید».
+                if self.receipt_is_stale(row['chat_id'], now):
+                    state.pop('receipt', None)
+                    self.db.save_conversation(row['chat_id'], row['user_id'], state, history)
                 continue
             if now - stamp < RECEIPT_SILENCE_SECONDS:
                 continue
