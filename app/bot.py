@@ -61,6 +61,10 @@ RECEIPT_ASK_AMOUNT = ('رسید دریافت شد. مبلغ دقیق را با �
 # SPEC-061: a *bare* figure this many times the outstanding balance is a unit
 # question, not a payment.  An explicit «تومان»/«ریال» is always taken as declared.
 AMBIGUOUS_AMOUNT_FACTOR = 7
+# SPEC-063: the closed set of labels a player may put in front of the amount.
+# The label must be followed by the digits themselves, so a sentence that merely
+# mentions a number («مبلغ را 1050000 کردم») is still not a payment.
+AMOUNT_LABEL = re.compile(r'^(?:مبلغ(?:\s+رسید)?|رسید|واریزی|واریز|پرداخت)\s*[:=]?\s*')
 # SPEC-062: how long a receipt photo may wait for its amount before the bot
 # cards it itself.  A constant, not a setting: a stale value must never make the
 # bot card a photo the player is still filling in.
@@ -1419,6 +1423,11 @@ class Bot:
         if not lines:
             return None
         value = normalize(lines[-1]).replace(',', '').replace('٬', '')
+        # SPEC-063: one known label in front of the number is still an amount
+        # («مبلغ رسید: ۵۲۵۰۰۰۰ تومان»), while a sentence that mentions a number
+        # («مبلغ را 1050000 کردم») is still refused: the label must be followed
+        # by the digits themselves, not by other words.
+        value = AMOUNT_LABEL.sub('', value)
         match = re.fullmatch(r'(\d+)\s*(تومان|تومن|ریال)?', value)
         if not match:
             return None
