@@ -405,6 +405,24 @@ def _duplicates(turns):
                      'پاسخ خالی و یک تاریخچهٔ قبلی.'}]
 
 
+def _amount_combinations(trusted):
+    """Return pairwise sums and absolute differences of trusted amounts (SPEC-068).
+
+    The model may add or subtract two balances the tools returned (for example
+    «جمع بدهی خودت و مجتبی روی هم …»).  Those results are grounded even though
+    the combined figure appears in no single tool result.  Only self+self and
+    self+other pairs of already-trusted numbers are accepted, so the answer
+    cannot introduce a new base amount.
+    """
+    values = sorted(value for value in trusted if value)
+    found = set()
+    for index, left in enumerate(values):
+        for right in values[index:]:
+            found.add(left + right)
+            found.add(abs(left - right))
+    return found
+
+
 def _unverified_numbers(turns):
     """A money amount in the answer that no tool result returned.
 
@@ -422,8 +440,13 @@ def _unverified_numbers(turns):
             continue                      # the answer shows its own arithmetic
         # SPEC-058: the attached card is written by `Service.preview` from the
         # database, so its amounts are evidence — the model cannot author it.
-        trusted = turn['results'] + ' ' + (turn.get('card') or '')
-        unknown = (_amounts(turn['answer']) - _amounts(trusted) - _amounts(turn['input']))
+        trusted_text = turn['results'] + ' ' + (turn.get('card') or '')
+        trusted = _amounts(trusted_text) | _amounts(turn['input'])
+        unknown = _amounts(turn['answer']) - trusted
+        if unknown:
+            # SPEC-068: a sum or difference of trusted amounts is arithmetic on
+            # evidence, not an invented number.
+            unknown -= _amount_combinations(trusted)
         if unknown:
             evidence = f"پاسخ: {sorted(unknown)} | ابزار: {sorted(_amounts(turn['results']))[:4]}"
             if turn.get('card'):
