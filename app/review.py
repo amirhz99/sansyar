@@ -36,11 +36,17 @@ CANNED = ('این درخواست نامرتبط است', 'این دستور را
 # A data question that reached the model without a single database read.
 DATA_WORDS = ('بدهی', 'بدهکار', 'بستانکار', 'مانده', 'حساب', 'قدر', 'چقدر',
               'سانس', 'حاضر', 'غیاب', 'رسید', 'کارت', 'گردش')
+# SPEC-066: the agent snapshot injects these settings into every prompt
+# (``app/agent.py``, ``snapshot['settings']``), so figures from them need no
+# tool call to be grounded.
+PROMPT_SETTING_KEYS = ('card', 'payment_note', 'default_location',
+                       'default_person_fee', 'default_venue_cost')
 # Money-sized numbers only: a bare 2 or 3 digit token is a count, a date or a time.
 MONEY = re.compile(r'\d{4,}')
 # A number only counts as an amount when it is written with a currency word next
-# to it; a bare 10-digit token is a user id, not money.
-MONEY_CONTEXT = re.compile(r'(\d[\d,٬]{2,})\s*(?:تومان|تومن|ریال|ت)')
+# to it; a bare 10-digit token is a user id, not money.  SPEC-066: a bank SMS
+# writes «۶،۰۰۰،۰۰۰- ریال» (Arabic comma, dash before the unit).
+MONEY_CONTEXT = re.compile(r'(\d[\d,٬،]{2,})\s*[-–—]?\s*(?:تومان|تومن|ریال|ت)')
 TRUNCATED_RESULT = 795
 DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
 REPORT_RETENTION_DAYS = 30
@@ -79,7 +85,8 @@ def _age_since(stamp):
 
 def _numbers(value):
     """Return the money-sized integers found in ``value`` (Persian digits ok)."""
-    text = str(value or '').translate(DIGITS).replace(',', '').replace('٬', '')
+    text = (str(value or '').translate(DIGITS)
+            .replace(',', '').replace('٬', '').replace('،', ''))
     return {int(match) for match in MONEY.findall(text)}
 
 
@@ -88,7 +95,7 @@ def _amounts(value):
     text = str(value or '').translate(DIGITS)
     found = set()
     for match in MONEY_CONTEXT.finditer(text):
-        digits = match.group(1).replace(',', '').replace('٬', '')
+        digits = match.group(1).replace(',', '').replace('٬', '').replace('،', '')
         if digits.isdigit() and int(digits) >= 1000:
             found.add(int(digits))
     return found
@@ -434,7 +441,17 @@ def _unverified_numbers(turns):
                      'که ابزار و کارت برنگردانده‌اند.'}]
 
 
-def _missing_read(turns):
+def _prompt_facts(db_path):
+    """Return the settings snapshot values the model always receives."""
+    marks = ','.join('?' for _ in PROMPT_SETTING_KEYS)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            f'SELECT value FROM settings WHERE key IN ({marks})',
+            PROMPT_SETTING_KEYS).fetchall()
+    return ' '.join(str(row['value'] or '') for row in rows)
+
+
+def _missing_read(turns, trusted=''):
     """A data question answered without a single database read."""
     hits = []
     for turn in turns:
@@ -446,6 +463,11 @@ def _missing_read(turns):
         if turn['tools'] or turn['tool_calls'] or not turn['answer']:
             continue
         if any(marker in turn['answer'] for marker in FAILURE_MARKERS):
+            continue
+        # SPEC-066: the card number and payment note come with every prompt, so
+        # an answer that only restates those figures is grounded, not a guess.
+        numbers = _numbers(turn['answer'])
+        if numbers and not (numbers - _numbers(trusted)):
             continue
         hits.append(_sample(turn, 'هیچ ابزاری اجرا نشد'))
     return [{'key': 'missing_read',
@@ -608,7 +630,8 @@ def detect(db_path, days=7, turns=None):
     if turns is None:
         turns = _turn_at(db_path, days)
     findings = []
-    for detector in (_duplicates(turns), _unverified_numbers(turns), _missing_read(turns),
+    for detector in (_duplicates(turns), _unverified_numbers(turns),
+                     _missing_read(turns, _prompt_facts(db_path)),
                      _unanswered(turns, _assistant_times(db_path, days)),
                      _tool_errors(turns), _slow(turns), _degraded(turns),
                      _llm_failures(db_path, days), _feedback(db_path, days)):
