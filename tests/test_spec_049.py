@@ -79,16 +79,21 @@ class ShortDebtTests(BaseCase):
         self.assertIn('رضا محمدی', answered)
 
     def test_the_tool_is_short_until_the_model_asks_for_full(self):
+        # SPEC-067: the detail view also needs the user's own request, so the
+        # tool is built with the debt question that carries the detail word.
+        def tools(message):
+            return {tool.name: tool for tool in
+                    bot.agent._make_tools(10, 10, False, {'first_name': 'علی'}, {},
+                                          current_message=message)}
         bot = self.bot
-        tools = {tool.name: tool for tool in
-                 bot.agent._make_tools(10, 10, False, {'first_name': 'علی'}, {})}
 
-        short = tools['query_database'].invoke({'target': 'debt'})
+        short = tools('بدهی من چقدره')['query_database'].invoke({'target': 'debt'})
         self.assertIn('بدهی: 350,000 تومان', short)
         self.assertIn('کارت:', short)
         self.assertNotIn('گردش حساب', short)
 
-        full = tools['query_database'].invoke({'target': 'debt', 'detail': 'full'})
+        full = tools('ریز بدهی‌ام را بگو')['query_database'].invoke(
+            {'target': 'debt', 'detail': 'full'})
         self.assertIn('گردش حساب', full)
 
 

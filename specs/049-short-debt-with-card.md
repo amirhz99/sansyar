@@ -69,7 +69,8 @@ ledger and the per-session history stay available with one extra word
   still reachable.
 - [x] AC-003: `/debt` answers briefly, and `/debt ریز` answers with the ledger.
 - [x] AC-004: The model's `debt` tool is short by default and full with
-  `detail='full'`.
+  `detail='full'` (SPEC-067: the detail word must also appear in the user's own
+  message).
 - [x] AC-005: The short answer carries the linked partners in both the command and
   the model-tool path, and shows no block when there is no link.
 
@@ -109,3 +110,6 @@ altered a verified contract from another specification.
 
 The detail word is accepted as the last token, so both `/debt ریز` and
 `/debt رضا محمدی ریز` work without a second command or a new argument syntax.
+
+SPEC-067 later made the tool's detail level depend on the user's own message as
+well, and had the agent re-attach the card line when the reply drops it.

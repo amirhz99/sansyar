@@ -21,6 +21,33 @@ from .service import (DETAIL_WORDS, MAX_BATCH, TEHRAN, UserError, integer, norma
 
 LOG = logging.getLogger('sans.agent')
 
+# SPEC-067: the detail view of a debt answer is opt-in.  The detail words are
+# the same catalogue ``/debt`` uses; the phrases cover the plain-Persian ways
+# people ask for the long report or the ledger history.
+DETAIL_PHRASES = ('گردش', 'گزارش', 'کدام سانس', 'چه سانس', 'لیست سانس', 'همه سانس')
+_DIGIT_MAP = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
+
+
+def _asked_details(message) -> bool:
+    """True when the user's own message explicitly asks for the detail view."""
+    text = normalize(message)
+    if not text:
+        return False
+    if set(text.split()) & DETAIL_WORDS:
+        return True
+    return any(phrase in text for phrase in DETAIL_PHRASES)
+
+
+def _digits_only(value) -> str:
+    """Return the digits of ``value`` as ASCII, ignoring separators (SPEC-067)."""
+    return re.sub(r'\D', '', str(value or '').translate(_DIGIT_MAP))
+
+
+def _debt_card_line(effects: dict, service, player_id) -> None:
+    """Record the card line to append when this debt answer owes money."""
+    if service.balance(player_id) > 0 and service.db.setting('card'):
+        effects['debt_card'] = f'کارت: {service.db.setting("card")}'
+
 
 def _jalali_short(value):
     """Render a date as «۱۴۰۵/۰۸/۰۶» for the model's snapshot (SPEC-026)."""
@@ -114,7 +141,7 @@ AGENT_SYSTEM_PROMPT = """تو «{bot_name}» هستی؛ دستیار هوشمن�
 
 ۲. مرز کارهای مستقیم و کارهای نیازمند تأیید ادمین:
    - کارهای خواندنی (`query_database`): همیشه آزاد. قبل از جواب دادن درباره بدهی، سانس یا حاضران، دیتابیس را چک کن.
-   - بدهی را **کوتاه و کلی** بگو: نام، مانده، و همان لحظه شمارهٔ کارت و متن پرداخت. ریز گردش حساب یا ماندهٔ هر سانس را فقط وقتی خودش خواست («ریز»، «تاریخچه»، «کدام سانس‌ها») با `query_database` و `detail='full'` بگیر؛ پیام را شلوغ نکن.
+   - بدهی را **کوتاه و کلی** بگو: نام، مانده، و همان لحظه شمارهٔ کارت و متن پرداخت. ریز گردش حساب یا ماندهٔ هر سانس را فقط وقتی خودش در همان پیام صریحاً خواست («ریز»، «جزئیات»، «تاریخچه»، «کدام سانس‌ها») با `query_database` و `detail='full'` بگیر؛ در غیر این صورت فقط همان خلاصه را بگو و پیام را با فهرست و جدول و ریز شلوغ نکن. هر جوابی که ماندهٔ بدهی مثبت را می‌گوید باید خط کارت و متن پرداخت را همان‌جا داشته باشد؛ هرگز آن را حذف نکن.
    - کارهای اجرایی روزمره (`manage_records`):
      * اگر کاربر «ادمین» است: ساخت و ویرایش بازیکنان، ساخت و ویرایش سانس‌ها (جدید یا قدیمی/ناقص)، و ثبت حضور و غیاب (تکی یا دسته‌جمعی برای چند نفر) را مستقیم و فوری با `manage_records` انجام بده و نتیجه را صمیمی گزارش کن.
      * تغییر تنظیمات (`card`، `payment_note`، `approval_required`) را با عملیات `update_settings` فقط به‌صورت پیشنهاد با دکمهٔ تأیید بساز؛ مقدار باید صریحاً در پیام همین نوبت کاربر نوشته شده باشد و هرگز از حافظه، پیام قبلی یا پاسخ‌هایی مثل «آره» برداشت نشود.
@@ -358,12 +385,16 @@ class SansAgent:
                     return json.dumps(info, ensure_ascii=False)
                 if target == 'debt':
                     # SPEC-049: short by default; the ledger walk only on request.
+                    # SPEC-067: the request must be in the user's own message —
+                    # a `detail='full'` the model chose on its own is ignored.
+                    detail_wanted = normalize(str(detail or '')).strip() in DETAIL_WORDS
                     level = (ResponseLevel.DETAILS
-                             if normalize(str(detail or '')).strip() in DETAIL_WORDS
+                             if (detail_wanted and _asked_details(current_message))
                              else ResponseLevel.SUMMARY)
                     if admin and reference:
                         p = service.player(reference)
                         effects['last_player_id'] = p['id']
+                        _debt_card_line(effects, service, p['id'])
                         return service.debt(p['id'], level) + service.shared_links(p['id'])
                     if admin and not reference:
                         return service.report()
@@ -372,6 +403,7 @@ class SansAgent:
                         return 'حساب بله این کاربر هنوز به بازیکنی متصل نشده است. ابتدا باید نام کاملش را بگوید تا با ابزار identify ثبت شود.'
                     # SPEC-049: the caller's own answer carries the partner block,
                     # exactly like `/debt`, so the two paths cannot diverge.
+                    _debt_card_line(effects, service, linked['id'])
                     return service.debt(linked['id'], level) + service.shared_links(linked['id'])
                 if target == 'pending':
                     if not admin:
@@ -1055,15 +1087,23 @@ class SansAgent:
         word, so a model that echoed the card still got it pasted on top: the
         same block appeared two or three times in one message.  Compare the block
         itself instead.
+
+        SPEC-067: a debt answer about a positive balance always carries the
+        configured card line.  When the model drops it, append the line the tool
+        recorded once; a reply that already shows those digits is left alone.
         """
         preview = effects.get('proposal_preview')
-        if not preview:
-            return reply
-        if not reply:
-            return preview
-        if preview.strip() in reply:
-            return reply
-        return f"{reply}\n\n{preview}"
+        if preview:
+            if not reply:
+                reply = preview
+            elif preview.strip() not in reply:
+                reply = f"{reply}\n\n{preview}"
+        card_line = effects.get('debt_card')
+        if card_line:
+            digits = _digits_only(card_line)
+            if digits and digits not in _digits_only(reply):
+                reply = f'{reply}\n{card_line}' if reply else card_line
+        return reply
 
     def run(
         self,

@@ -333,7 +333,7 @@ def parse_session_datetime(value, now=None):
 
 
 # SPEC-049: words that ask for the long balance report instead of the short one.
-DETAIL_WORDS = frozenset({'ریز', 'جزئیات', 'کامل', 'تاریخچه', 'full', 'details'})
+DETAIL_WORDS = frozenset({'ریز', 'جزئیات', 'جزییات', 'کامل', 'تاریخچه', 'full', 'details'})
 
 ADMIN_ACTIONS = {'new_player', 'new_session', 'update_session', 'attendance',
                  'finalize', 'adjustment', 'settings', 'player_note', 'settle',
