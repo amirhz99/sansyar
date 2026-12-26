@@ -163,10 +163,11 @@ def flush_outbox(db, client, limit=20, pace=0.15):
                 if pace:
                     time.sleep(pace)
                 continue
-            if row['method'] == 'editMessageReplyMarkup' and exc.code in (400, 403):
+            if row['method'] == 'editMessageReplyMarkup' and exc.code in (400, 403, 404):
                 # SPEC-056: the card is deleted, already closed, or not ours to
                 # edit.  No retry can fix that, and a stuck row would stall every
-                # later message behind it.
+                # later message behind it.  SPEC-065: Bale answers 404 for a
+                # message it no longer lets us edit; the same rule applies.
                 with db.conn:
                     db.execute('DELETE FROM outbox WHERE id=?', (row['id'],))
                 LOG.warning('Outbox %s editMessageReplyMarkup dropped (%s)', row['id'], exc)
